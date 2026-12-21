@@ -1,0 +1,14 @@
+# Build outputs
+/bin/
+/dist/
+
+# Test and coverage artifacts
+*.test
+*.out
+coverage.txt
+cover.out
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store

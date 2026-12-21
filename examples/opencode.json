@@ -1,0 +1,17 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "mattermost": {
+        "type": "local",
+        "command": ["mattermost-mcp", "serve"],
+        "environment": {
+          "MATTERMOST_URL": "https://mattermost.example.com",
+          "MATTERMOST_TOKEN": "{env:MATTERMOST_TOKEN}",
+          "MATTERMOST_READ_ONLY": "true",
+          "MATTERMOST_ALLOW_DESTRUCTIVE": "0"
+        }
+      }
+    }
+  }
+}

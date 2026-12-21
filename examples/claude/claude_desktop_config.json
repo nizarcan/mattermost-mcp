@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "mattermost": {
+      "command": "mattermost-mcp",
+      "args": ["serve"],
+      "env": {
+        "MATTERMOST_URL": "https://mattermost.example.com",
+        "MATTERMOST_TOKEN": "<your-bot-or-personal-access-token>",
+        "MATTERMOST_READ_ONLY": "true"
+      }
+    }
+  }
+}
