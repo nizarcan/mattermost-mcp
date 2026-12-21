@@ -16,8 +16,12 @@ into one native binary with **read-only defaults**, **layered guardrails**, and
 - **Flexible auth:** bot/PAT bearer token, username/password (+ MFA) with
   automatic single-flight re-login on `401`, or cookie + CSRF. Credentials saved
   by `login` are mode `0600` in an XDG config directory.
-- **Transports:** stdio (default) and Streamable HTTP with `/health` and
-  optional constant-time bearer protection.
+- **Transports:** stdio (default) and Streamable HTTP with `/health`,
+  optional base-path mounting, static bearer protection, and an embedded
+  OAuth 2.1 authorization server (PKCE, dynamic client registration) for
+  remote MCP clients such as ChatGPT and Claude.
+- **Container image:** multi-stage `Dockerfile` producing a static non-root
+  distroless image for `linux/amd64` and `linux/arm64`.
 - **Resilient client:** timeouts, retries with exponential backoff + jitter,
   `Retry-After` support, connection pooling, proxy env support, extra CA certs,
   optional TLS verification bypass, metadata TTL cache, and parallel team /
@@ -117,10 +121,13 @@ env, env beats saved config):
 | Flag | Description |
 | --- | --- |
 | `--transport stdio\|http` | Transport (default `stdio`). |
-| `--host HOST` | HTTP bind host (default `127.0.0.1`). Non-loopback hosts require an MCP bearer token. |
+| `--host HOST` | HTTP bind host (default `127.0.0.1`). Non-loopback hosts require an MCP bearer token or OAuth. |
 | `--port PORT` | HTTP bind port (default `8732`). |
-| `--path PATH` | HTTP MCP path (default `/mcp`; `/health` is always served separately). |
-| `--mcp-token TOKEN` | Require `Authorization: Bearer TOKEN` on the HTTP MCP path. Prefer `MATTERMOST_MCP_TOKEN` so the token is not in process args. |
+| `--path PATH` | HTTP MCP path when no base path is set (default `/mcp`; `/health` is always served separately). With a base path, it is served under that prefix in addition to `<base>` and `<base>/mcp`. |
+| `--base-path PATH` | Mount prefix for all HTTP endpoints (for example `/mattermost`; env `MATTERMOST_MCP_BASE_PATH`). Empty means root. |
+| `--public-url URL` | Public base URL of the MCP endpoint (no trailing slash), used as OAuth issuer and resource identifier (env `MATTERMOST_PUBLIC_URL`). Required when OAuth is enabled with HTTP. |
+| `--oauth-enabled` | Enable the embedded OAuth 2.1 authorization server (env `MATTERMOST_OAUTH_ENABLED=1`). |
+| `--mcp-token TOKEN` | Require `Authorization: Bearer TOKEN` on the HTTP MCP paths (or accept it alongside OAuth). Prefer `MATTERMOST_MCP_TOKEN` so the token is not in process args. |
 | `--check` | Validate configuration, print a redacted JSON summary, and exit without starting the server or touching the network. |
 | `--url`, `--token`, `--username`, `--password`, `--mfa-token`, `--cookie`, `--csrf`, `--user-id`, `--auth-mode`, `--default-team`, `--config` | Credential / identity / config path flags. |
 | `--read-only[=bool]`, `--enable-write`, `--allow-destructive` | Guardrail mode flags. `--read-only` forces read-only; `--read-only=false` or `--enable-write` enables writes. |
@@ -184,8 +191,16 @@ environment variables are treated as unset. Booleans accept
 | `MATTERMOST_UPLOAD_DIRS` | empty | Comma-separated directories allowed for `upload_file`. Empty means any readable regular file (`--upload-dirs`). |
 | `MATTERMOST_DOWNLOADS_DIR` | `~/Downloads/mattermost` | Download directory; `destination_dir` must remain inside it (`--downloads-dir`). |
 | `MATTERMOST_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, or `error`; all logs go to stderr (`--log-level`). |
-| `MATTERMOST_MCP_TOKEN` | empty | When set, `/mcp` requires `Authorization: Bearer <token>` (constant-time hash comparison). |
+| `MATTERMOST_MCP_TOKEN` | empty | When set, the HTTP MCP endpoint requires `Authorization: Bearer <token>` (constant-time hash comparison). With OAuth enabled, either this static token or a valid OAuth access token is accepted. |
 | `MATTERMOST_MCP_TRANSPORT`, `MATTERMOST_MCP_HOST`, `MATTERMOST_MCP_PORT`, `MATTERMOST_MCP_PATH` | `stdio`, `127.0.0.1`, `8732`, `/mcp` | Optional env equivalents for transport flags. |
+| `MATTERMOST_MCP_BASE_PATH` | empty (root) | HTTP mount prefix, normalized to a leading slash with no trailing slash (for example `/mattermost`). |
+| `MATTERMOST_PUBLIC_URL` | empty | Public base URL of the MCP endpoint (for example `https://mcp.example.com/mattermost`), used as OAuth issuer and resource identifier. Required for HTTP + OAuth. |
+| `MATTERMOST_OAUTH_ENABLED` | `0` | Set `1` to enable the OAuth 2.1 authorization server and protect the HTTP MCP endpoint with OAuth access tokens (plus `MATTERMOST_MCP_TOKEN` if also set). |
+| `MATTERMOST_OAUTH_PASSWORD` / `MATTERMOST_OAUTH_PASSWORD_FILE` | none | Password for the browser login page that gates authorization. The env var wins over the file; the file has trailing newlines trimmed. Required when OAuth is enabled. |
+| `MATTERMOST_OAUTH_SIGNING_KEY` / `MATTERMOST_OAUTH_SIGNING_KEY_FILE` | none | HMAC-SHA256 secret (at least 32 bytes) used to sign all OAuth tokens. The env var wins over the file. Required when OAuth is enabled. |
+| `MATTERMOST_OAUTH_TOKEN_TTL` | `3600` | Access token lifetime in seconds. |
+| `MATTERMOST_OAUTH_REFRESH_TTL` | `2592000` | Refresh token lifetime in seconds (30 days). |
+| `MATTERMOST_OAUTH_ALLOWED_REDIRECT_URIS` | empty | Comma-separated extra redirect URI glob patterns (see below). Built-in client redirect patterns are always allowed. |
 
 ## Authentication modes
 
@@ -303,28 +318,33 @@ for OpenCode, Claude Desktop, and most local MCP clients.
 ```bash
 export MATTERMOST_URL="https://mattermost.example.com"
 export MATTERMOST_TOKEN="…"
-export MATTERMOST_MCP_TOKEN="$(openssl rand -hex 24)"   # optional but recommended
+export MATTERMOST_MCP_TOKEN="$(openssl rand -hex 24)"   # optional static bearer token
 
 mattermost-mcp serve --transport http --host 127.0.0.1 --port 8732 --path /mcp
 ```
 
-- MCP endpoint: `http://127.0.0.1:8732/mcp` (Go SDK `StreamableHTTPHandler`).
-- Health endpoint (unauthenticated): `GET /health` →
-  `{"status":"ok","name":"mattermost-mcp","version":"0.1.0","transport":"http","write_enabled":false,"destructive_enabled":false,"auth_required":true}`.
-- When `MATTERMOST_MCP_TOKEN` (or `--mcp-token`) is set, `/mcp` requires
-  `Authorization: Bearer <token>`; missing/invalid tokens receive `401` with
-  `WWW-Authenticate: Bearer`. Comparison uses SHA-256 + constant-time compare.
-- Binding to a non-loopback host without an MCP bearer token is refused at
-  startup.
+- MCP endpoint: `<base>` and `<base>/mcp` (Go SDK `StreamableHTTPHandler`).
+  With no base path, the existing `--path` (default `/mcp`) is used; with a
+  base path such as `--base-path /mattermost`, both `/mattermost` and
+  `/mattermost/mcp` (plus trailing-slash forms) serve the MCP handler.
+- Health endpoint (unauthenticated): `GET /health` and `GET <base>/health` →
+  `{"status":"ok","name":"mattermost-mcp","version":"0.1.0","transport":"http","write_enabled":false,"destructive_enabled":false,"auth_required":true,"oauth_enabled":false,"base_path":""}`.
+- When `MATTERMOST_MCP_TOKEN` (or `--mcp-token`) is set, the MCP endpoint
+  requires `Authorization: Bearer <token>`; missing/invalid tokens receive
+  `401` with `WWW-Authenticate: Bearer realm="mattermost-mcp"`. Comparison uses
+  SHA-256 + constant-time compare.
+- Binding to a non-loopback host without an MCP bearer token or OAuth is
+  refused at startup. If neither is configured on a loopback bind, the server
+  keeps the unauthenticated behavior and logs a warning.
 - The SDK's localhost/DNS-rebinding protection is active by default. Put TLS
   (or a private network/tunnel) in front of the HTTP transport for remote use.
 
 ```bash
 curl -s http://127.0.0.1:8732/health
-# MCP clients send JSON-RPC POSTs to /mcp with the bearer header.
+# MCP clients send JSON-RPC POSTs to /mcp (or <base>) with the bearer header.
 ```
 
-Generic remote MCP client entry:
+Generic remote MCP client entry with a static token:
 
 ```json
 {
@@ -338,10 +358,225 @@ Generic remote MCP client entry:
 }
 ```
 
+### OAuth 2.1 for remote MCP clients
+
+When `MATTERMOST_OAUTH_ENABLED=1` (or `--oauth-enabled`), the HTTP transport
+embeds a self-contained OAuth 2.1 authorization server implemented with the Go
+standard library. Remote clients dynamically register, open a browser login
+page, and receive short-lived bearer access tokens (plus refresh tokens) after
+PKCE verification. No new dependencies or external identity provider are
+required.
+
+```bash
+export MATTERMOST_URL="https://mattermost.example.com"
+export MATTERMOST_TOKEN="…"                       # bot/PAT token the MCP server uses toward Mattermost
+export MATTERMOST_MCP_BASE_PATH="/mattermost"     # serve MCP at /mattermost and /mattermost/mcp
+export MATTERMOST_PUBLIC_URL="https://mcp.example.com/mattermost"
+export MATTERMOST_OAUTH_ENABLED="1"
+export MATTERMOST_OAUTH_PASSWORD_FILE="/run/secrets/mattermost-oauth-password"
+export MATTERMOST_OAUTH_SIGNING_KEY_FILE="/run/secrets/mattermost-oauth-signing-key"  # >= 32 bytes
+export MATTERMOST_MCP_TOKEN="$(openssl rand -hex 24)"   # optional static bearer fallback
+
+mattermost-mcp serve --transport http --host 0.0.0.0 --port 8732
+```
+
+`MATTERMOST_PUBLIC_URL` is the public base URL of the MCP endpoint (no trailing
+slash). It is used as the OAuth issuer, token audience, and resource
+identifier. It is required (and validated) when OAuth is enabled with the HTTP
+transport; malformed values fail at startup. `MATTERMOST_OAUTH_PASSWORD` and
+`MATTERMOST_OAUTH_SIGNING_KEY` can be given directly or via `*_FILE` (env wins
+over file, trailing newlines are trimmed; the signing key must be at least 32
+bytes). Alternatively use `--base-path`, `--public-url`, and `--oauth-enabled`.
+With OAuth enabled, `MATTERMOST_MCP_TOKEN` is still accepted alongside valid
+OAuth access tokens.
+
+Endpoints (with `<base>` = `MATTERMOST_MCP_BASE_PATH`, empty for root):
+
+| Endpoint | Auth | Purpose |
+| --- | --- | --- |
+| `<base>`, `<base>/mcp` | Bearer | MCP Streamable HTTP endpoint (canonical and alias; trailing slash accepted). |
+| `/health`, `<base>/health` | none | Health JSON including `oauth_enabled` and `base_path`. |
+| `<base>/oauth/register` | none | RFC 7591 dynamic client registration (`POST`, public clients, `token_endpoint_auth_method: "none"` only). |
+| `<base>/oauth/authorize` | none (password gate on POST) | `GET` validates the request and renders the self-contained login page; `POST` verifies `MATTERMOST_OAUTH_PASSWORD` and redirects with `code` + `state`. |
+| `<base>/oauth/token` | none | `POST` form-encoded `authorization_code` (PKCE S256 verifier required) and `refresh_token` grants. |
+| `/.well-known/oauth-protected-resource<base>`, `<base>/.well-known/oauth-protected-resource`, `/.well-known/oauth-protected-resource` | none | RFC 9728 protected resource metadata. |
+| `/.well-known/oauth-authorization-server<base>`, `<base>/.well-known/oauth-authorization-server`, `/.well-known/oauth-authorization-server` | none | RFC 8414 authorization server metadata. |
+| `/.well-known/openid-configuration<base>`, `<base>/.well-known/openid-configuration`, `/.well-known/openid-configuration` | none | Alias returning the same JSON as authorization server metadata. |
+
+Flow and details:
+
+1. The client registers via `POST <base>/oauth/register` with `redirect_uris`
+   (each must match an allowed redirect pattern), optional `client_name`,
+   `grant_types`, `response_types`, and `scope`. The returned `client_id` is a
+   signed token encoding a random client ID, redirect URIs, client name, and
+   issue time; no client secret is issued (`token_endpoint_auth_method: none`).
+2. The client sends the user to `GET <base>/oauth/authorize` with
+   `response_type=code`, `client_id`, registered `redirect_uri`,
+   `code_challenge` (43–128 base64url chars), `code_challenge_method=S256`,
+   optional `state`, `scope` (`mcp` default; `offline_access` also accepted,
+   unknown scopes or missing `mcp` rejected with 400), and optional `resource`
+   (must equal `<MATTERMOST_PUBLIC_URL>` or with a trailing slash). Validation
+   errors return an HTML 400 and never redirect to an unvalidated URI.
+3. The browser login page (title “Mattermost MCP”) shows the client name and
+   redirect host, posts to `<base>/oauth/authorize` with a signed 10-minute
+   request token, and requires `MATTERMOST_OAUTH_PASSWORD` (constant-time
+   comparison). Failed logins return 401 and are crudely rate-limited to 10
+   per IP per minute. Success mints a signed 120-second authorization code and
+   redirects to `redirect_uri` with `code` (and `state` if provided).
+4. `POST <base>/oauth/token` with `grant_type=authorization_code` requires
+   `code`, `redirect_uri`, `client_id`, and `code_verifier`, verifies the code
+   (signature, type, issuer/audience, expiry, client/redirect match) and PKCE
+   `S256` (`base64url(sha256(verifier)) == code_challenge`), then returns
+   `access_token`, `token_type: "Bearer"`, `expires_in`, `refresh_token`, and
+   `scope` with `Cache-Control: no-store` and `Pragma: no-cache`. Auth codes are
+   single-use via a short-lived in-memory replay guard.
+5. `grant_type=refresh_token` with `refresh_token` and `client_id` issues a new
+   access token and a rotated refresh token. Defaults: access token 3600s
+   (`MATTERMOST_OAUTH_TOKEN_TTL`), refresh token 30 days
+   (`MATTERMOST_OAUTH_REFRESH_TTL`).
+
+Built-in redirect URI patterns (plus comma-separated extra glob patterns from
+`MATTERMOST_OAUTH_ALLOWED_REDIRECT_URIS`; `*` matches any characters including
+`/`):
+
+```text
+http://localhost:*
+http://127.0.0.1:*
+https://claude.ai/*
+https://chatgpt.com/connector/oauth/*
+https://chatgpt.com/connector_platform_oauth_redirect
+https://vscode.dev/redirect
+https://insiders.vscode.dev/redirect
+https://antigravity.google/oauth-callback
+https://www.cursor.com/*
+cursor://anysphere.cursor-mcp/oauth/*
+https://oauth-redirect.googleusercontent.com/r/*
+https://grok.com/connectors-oauth-exchange-code/
+```
+
+MCP endpoint authentication: a request without a valid OAuth access token (or
+valid static `MATTERMOST_MCP_TOKEN`) receives `401` with
+`WWW-Authenticate: Bearer resource_metadata="https://<host>/.well-known/oauth-protected-resource<base>", scope="mcp"`;
+when a bearer token was supplied but invalid, `error="invalid_token"` is
+appended. Tokens must be type `access`, match issuer/audience, be unexpired,
+and include the `mcp` scope. The 401 is returned directly as JSON by the auth
+middleware so MCP clients see an unauthenticated request, not an SSE 200.
+
+Tokens are stateless compact JWTs signed with HS256 (HMAC-SHA256) using
+`MATTERMOST_OAUTH_SIGNING_KEY`. There is no server-side token storage, so
+individual tokens cannot be revoked; rotate the signing key (all existing
+access/refresh tokens are invalidated) to revoke access, and keep the key
+secret. Refresh tokens are rotated on each use, but because verification is
+stateless the previous refresh token remains valid until its own expiry;
+rotate the signing key for immediate revocation. Authorization codes are
+single-use per process via an in-memory guard (restart clears it). OAuth is
+disabled by default: without `MATTERMOST_OAUTH_ENABLED=1`, none of the OAuth
+or metadata routes exist and existing HTTP behavior is unchanged.
+
+### Kubernetes deployment example
+
+Reference settings for `https://mcp.example.com/mattermost`:
+
+```yaml
+# Container environment (secrets injected via your secret manager / mounted files)
+MATTERMOST_URL: https://mattermost.example.com
+MATTERMOST_TOKEN: <from your secret manager kv-apps/mattermost/app>
+MATTERMOST_MCP_BASE_PATH: /mattermost
+MATTERMOST_PUBLIC_URL: https://mcp.example.com/mattermost
+MATTERMOST_OAUTH_ENABLED: "1"
+MATTERMOST_OAUTH_PASSWORD_FILE: /run/secrets/oauth-password
+MATTERMOST_OAUTH_SIGNING_KEY_FILE: /run/secrets/oauth-signing-key
+MATTERMOST_READ_ONLY: "true"
+```
+
+Run the image listening on `0.0.0.0:8732` (the image default command is
+`serve`; pass `--transport http --host 0.0.0.0`). Route both `/mattermost*`
+and `/.well-known/*/mattermost*` (for example Traefik path prefix rules) to
+the service, and probe `/health` (or `/mattermost/health`) on port `8732`.
+Keep the signing key and OAuth password in Kubernetes secrets sourced from
+your secret manager; never bake them into the image or ConfigMap. The password is what users
+type on the browser login page during OAuth authorization.
+
+## Container image
+
+The multi-stage [`Dockerfile`](Dockerfile) builds a static (`CGO_ENABLED=0`)
+binary with `golang:1.25` and copies it into
+`gcr.io/distroless/static-debian12:nonroot`. It runs as `nonroot:nonroot`,
+exposes port `8732`, has entrypoint `/usr/local/bin/mattermost-mcp`, and
+defaults to `serve`. Cross-compilation uses `TARGETOS`/`TARGETARCH`, so
+`docker buildx build --platform linux/amd64,linux/arm64` works without
+architecture-specific code.
+
+```bash
+docker build -t mattermost-mcp:0.1.0 .     # or: make docker-build
+docker run --rm mattermost-mcp:0.1.0 --version
+
+docker run --rm -p 8732:8732 \
+  -e MATTERMOST_URL=https://mattermost.example.com \
+  -e MATTERMOST_TOKEN="$MATTERMOST_TOKEN" \
+  -e MATTERMOST_MCP_BASE_PATH=/mattermost \
+  -e MATTERMOST_PUBLIC_URL=http://localhost:8732/mattermost \
+  -e MATTERMOST_OAUTH_ENABLED=1 \
+  -e MATTERMOST_OAUTH_PASSWORD="$MATTERMOST_OAUTH_PASSWORD" \
+  -e MATTERMOST_OAUTH_SIGNING_KEY="$(openssl rand -hex 32)" \
+  mattermost-mcp:0.1.0 serve --transport http --host 0.0.0.0 --port 8732
+```
+
+Distroless has no shell and runs as non-root; mount writable volumes for
+`MATTERMOST_DOWNLOADS_DIR` / upload paths if you use the file tools. The image
+includes CA certificates for HTTPS Mattermost servers.
+
 ## MCP client configuration
 
 Ready-to-copy files live in [`examples/`](examples/). Replace the binary path
 if `mattermost-mcp` is not on the client's `PATH`.
+
+### Remote clients (ChatGPT, Claude, OpenCode)
+
+Use the public OAuth-enabled URL (for example
+`https://mcp.example.com/mattermost`) — no local binary or Mattermost token is
+needed in the client:
+
+- **ChatGPT:** Settings → Connectors → **Add custom MCP server**, enter
+  `https://mcp.example.com/mattermost`. ChatGPT discovers the OAuth metadata,
+  registers a client, opens the Mattermost MCP login page, and completes PKCE.
+  Enter the `MATTERMOST_OAUTH_PASSWORD` value configured for the
+  server (the password is only on the browser login page, not in ChatGPT).
+  The server must be reachable at the public URL with OAuth enabled.
+- **Claude Code:**
+
+  ```bash
+  claude mcp add --transport http mattermost https://mcp.example.com/mattermost
+  ```
+
+  Run `/mcp` inside Claude Code if it prompts for authentication, then log in
+  with `MATTERMOST_OAUTH_PASSWORD`. For a static token instead, pass
+  `--header "Authorization: Bearer $MATTERMOST_MCP_TOKEN"`.
+- **Claude.ai / Claude Desktop custom connector:** add a remote MCP connector
+  with URL `https://mcp.example.com/mattermost` and complete the OAuth login in
+  the browser.
+- **OpenCode remote config:** add a remote server entry next to the local one
+  (alongside `mcp.servers` in the example below); OpenCode connects to the HTTP
+  endpoint and supports OAuth 2.1 browser authorization, or you can use a
+  static bearer header with `MATTERMOST_MCP_TOKEN`:
+
+  ```json
+  {
+    "$schema": "https://opencode.ai/config.json",
+    "mcp": {
+      "servers": {
+        "mattermost-remote": {
+          "type": "remote",
+          "url": "https://mcp.example.com/mattermost"
+        }
+      }
+    }
+  }
+  ```
+
+  Complete the browser login with `MATTERMOST_OAUTH_PASSWORD` when prompted;
+  if your OpenCode version does not implement the browser OAuth flow, use the
+  local stdio config below or configure the static bearer header.
 
 ### OpenCode (`~/.config/opencode/opencode.json`)
 
@@ -531,27 +766,32 @@ make race       # go test -race ./...
 make check      # vet + test + build
 make fmt        # gofmt -s -w cmd internal
 make run        # build and run `serve` (stdio)
+make docker-build  # docker build -t mattermost-mcp:$(VERSION) .
 make clean
 ```
 
 Tests are fully offline: `internal/mmtest` is a stateful fake Mattermost REST
 server enforcing bearer/cookie/CSRF auth, exact paths, and guardrails.
-Integration tests cover in-memory MCP sessions, a built binary over stdio, and
-the Streamable HTTP transport with bearer auth and `/health`. CI
-(`.github/workflows/ci.yml`) runs vet, race tests, a native build, and static
-`linux/amd64` + `linux/arm64` cross-builds.
+Integration tests cover in-memory MCP sessions, a built binary over stdio, the
+Streamable HTTP transport with bearer auth and `/health`, base-path/well-known
+routing, the full OAuth 2.1 flow (DCR, login page, PKCE exchange, refresh,
+replay rejection, 401 `WWW-Authenticate`), and OAuth with the built binary.
+CI (`.github/workflows/ci.yml`) runs vet, race tests, a native build, and
+static `linux/amd64` + `linux/arm64` cross-builds.
 
 ### Repository layout
 
 | Path | Purpose |
 | --- | --- |
 | `cmd/mattermost-mcp/` | CLI (`serve`, `login`, `status`, `logout`, `version`), HTTP transport, CLI/binary integration tests. |
-| `internal/config/` | Flag/env/saved-config resolution, URL and cookie validation, `0600` credential storage. |
+| `internal/config/` | Flag/env/saved-config resolution, URL/redirect/base-path validation, `0600` credential storage. |
+| `internal/oauth/` | Embedded OAuth 2.1 authorization server: HS256 token signer, redirect glob matcher, DCR/authorize/token handlers. |
 | `internal/mm/` | Mattermost REST v4 client: auth, single-flight 401 refresh, retries, TLS, caching, typed API methods. |
 | `internal/policy/` | Allowlist parser/checker, write/destructive gates, mention and length validation, rate limiter, email redaction. |
 | `internal/fsutil/` | Portable filename sanitization, never-overwrite creation, directory confinement, upload allowlist. |
 | `internal/mcpserver/` | MCP server wiring, 50 tools, resource resolution, output views, downloads/uploads. |
 | `internal/mmtest/` | Test-only fake Mattermost server. |
+| `Dockerfile`, `.dockerignore` | Multi-stage static non-root container image (`linux/amd64` / `linux/arm64`). |
 | `examples/` | OpenCode, Claude Desktop, and generic MCP client configs. |
 | `docs/prior-art.md` | Feature catalog of the ten reference servers, comparison, adopted ideas. |
 
@@ -569,6 +809,13 @@ the Streamable HTTP transport with bearer auth and `/health`. CI
   file so it can refresh sessions after restart; MFA tokens are never stored.
 - `MATTERMOST_COOKIE` and `--enable-write` are convenience additions beyond the
   minimum env/flag list.
+- OAuth tokens are stateless HS256 JWTs: there is no server-side revocation
+  list, so rotate `MATTERMOST_OAUTH_SIGNING_KEY` to invalidate all tokens.
+  Refresh tokens are rotated on use, but a previous refresh token remains valid
+  until its own expiry for the same reason. Authorization code replay
+  protection is in-memory only (cleared on restart). The login password is a
+  shared browser gate (constant-time compared, 10 failures/IP/minute); use a
+  strong secret stored in your secret manager.
 
 ## License
 

@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -173,6 +174,147 @@ func (b bearerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	clone := req.Clone(req.Context())
 	clone.Header.Set("Authorization", "Bearer "+b.token)
 	return http.DefaultTransport.RoundTrip(clone)
+}
+
+func TestBinaryHTTPOAuthIntegration(t *testing.T) {
+	bin := buildBinary(t)
+	fake := mmtest.New()
+	defer fake.Close()
+	port := freePort(t)
+	base := "http://127.0.0.1:" + strconv.Itoa(port)
+	publicURL := base + "/mattermost"
+
+	dir := t.TempDir()
+	pwFile := filepath.Join(dir, "oauth-password")
+	keyFile := filepath.Join(dir, "oauth-key")
+	if err := os.WriteFile(pwFile, []byte("binary-oauth-password\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyFile, []byte(strings.Repeat("s", 48)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var stderr bytes.Buffer
+	cmd := exec.Command(bin, "serve", "--transport", "http", "--host", "127.0.0.1", "--port", strconv.Itoa(port),
+		"--base-path", "/mattermost", "--public-url", publicURL, "--oauth-enabled")
+	cmd.Env = processEnv(t, "MATTERMOST_URL="+fake.URL, "MATTERMOST_TOKEN="+fake.Token,
+		"MATTERMOST_OAUTH_PASSWORD_FILE="+pwFile, "MATTERMOST_OAUTH_SIGNING_KEY_FILE="+keyFile)
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start http oauth binary: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	defer func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+	}()
+
+	client := noRedirectClient()
+	deadline := time.Now().Add(8 * time.Second)
+	for {
+		resp, err := client.Get(base + "/mattermost/health")
+		if err == nil {
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode == 200 && strings.Contains(string(body), `"oauth_enabled":true`) {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("oauth http server did not become healthy; stderr:\n%s", stderr.String())
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// Root RFC 9728 metadata reflects the dynamic public URL.
+	resp, body := doRequest(t, client, http.MethodGet, base+"/.well-known/oauth-protected-resource/mattermost", nil, nil)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(body, `"resource":"`+publicURL+`"`) {
+		t.Fatalf("metadata = %d %s", resp.StatusCode, body)
+	}
+	// OAuth endpoints are also served under the base path.
+	resp, body = doRequest(t, client, http.MethodGet, base+"/mattermost/oauth/authorize", nil, nil)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("base-prefixed authorize = %d %s", resp.StatusCode, body)
+	}
+
+	redirectURI := "http://localhost:9876/callback"
+	clientID := registerTestClient(t, base, redirectURI, "Binary Test Client")
+	q := url.Values{
+		"response_type":         {"code"},
+		"client_id":             {clientID},
+		"redirect_uri":          {redirectURI},
+		"code_challenge":        {pkceChallengeForTest(testVerifier)},
+		"code_challenge_method": {"S256"},
+		"state":                 {"bin-state"},
+	}
+	resp, loginHTML := doRequest(t, client, http.MethodGet, base+"/mattermost/oauth/authorize?"+q.Encode(), nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("authorize GET = %d %s", resp.StatusCode, loginHTML)
+	}
+	form := url.Values{"request": {extractRequestToken(t, loginHTML)}, "password": {"binary-oauth-password"}}
+	resp, body = doRequest(t, client, http.MethodPost, base+"/mattermost/oauth/authorize", strings.NewReader(form.Encode()), map[string]string{
+		"Content-Type": "application/x-www-form-urlencoded",
+	})
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("authorize POST = %d %s", resp.StatusCode, body)
+	}
+	loc, err := url.Parse(resp.Header.Get("Location"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	code := loc.Query().Get("code")
+	if code == "" || loc.Query().Get("state") != "bin-state" {
+		t.Fatalf("redirect query = %v", loc.Query())
+	}
+	resp, body = doRequest(t, client, http.MethodPost, base+"/mattermost/oauth/token", strings.NewReader(url.Values{
+		"grant_type":    {"authorization_code"},
+		"code":          {code},
+		"redirect_uri":  {redirectURI},
+		"client_id":     {clientID},
+		"code_verifier": {testVerifier},
+	}.Encode()), map[string]string{"Content-Type": "application/x-www-form-urlencoded"})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("token exchange = %d %s", resp.StatusCode, body)
+	}
+	var tokens tokenJSON
+	if err := json.Unmarshal([]byte(body), &tokens); err != nil || tokens.AccessToken == "" || tokens.RefreshToken == "" {
+		t.Fatalf("token response = %s err=%v", body, err)
+	}
+
+	// The OAuth access token works against the path-prefixed MCP endpoint.
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	mcpClient := mcp.NewClient(&mcp.Implementation{Name: "it-oauth-client", Version: "1.0.0"}, nil)
+	session, err := mcpClient.Connect(ctx, &mcp.StreamableClientTransport{
+		Endpoint:             publicURL,
+		HTTPClient:           &http.Client{Transport: bearerTransport{token: tokens.AccessToken}},
+		DisableStandaloneSSE: true,
+		MaxRetries:           -1,
+	}, nil)
+	if err != nil {
+		t.Fatalf("oauth MCP connect: %v; stderr:\n%s", err, stderr.String())
+	}
+	res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "get_me", Arguments: map[string]any{}})
+	if err != nil || res.IsError {
+		t.Fatalf("oauth MCP get_me: res=%+v err=%v", res, err)
+	}
+	if err := session.Close(); err != nil {
+		t.Fatalf("oauth MCP close: %v", err)
+	}
+	if err := cmd.Process.Signal(os.Interrupt); err != nil {
+		t.Fatalf("signal http oauth binary: %v", err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("http oauth binary exit: %v\nstderr:\n%s", err, stderr.String())
+		}
+	case <-time.After(8 * time.Second):
+		_ = cmd.Process.Kill()
+		t.Fatalf("http oauth binary did not shut down gracefully; stderr:\n%s", stderr.String())
+	}
 }
 
 func TestBinaryHTTPIntegration(t *testing.T) {

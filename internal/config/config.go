@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	pathpkg "path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -21,17 +22,20 @@ const (
 	AuthPassword = "password"
 	AuthCookie   = "cookie"
 
-	DefaultMaxMessageLen = 16383
-	DefaultWriteLimit    = 20
-	DefaultWriteWindow   = 10 * time.Minute
-	DefaultTimeoutSec    = 30
-	DefaultMaxRetries    = 3
-	DefaultCacheTTLSec   = 60
-	DefaultMaxDownloadMB = 25
-	DefaultHTTPHost      = "127.0.0.1"
-	DefaultHTTPPort      = 8732
-	DefaultHTTPPath      = "/mcp"
-	DefaultLogLevel      = "info"
+	DefaultMaxMessageLen      = 16383
+	DefaultWriteLimit         = 20
+	DefaultWriteWindow        = 10 * time.Minute
+	DefaultTimeoutSec         = 30
+	DefaultMaxRetries         = 3
+	DefaultCacheTTLSec        = 60
+	DefaultMaxDownloadMB      = 25
+	DefaultHTTPHost           = "127.0.0.1"
+	DefaultHTTPPort           = 8732
+	DefaultHTTPPath           = "/mcp"
+	DefaultLogLevel           = "info"
+	DefaultOAuthTokenTTLSec   = 3600
+	DefaultOAuthRefreshTTLSec = 2592000
+	MinOAuthSigningKeyBytes   = 32
 )
 
 // LookupEnv is the environment lookup used by config resolution. It matches
@@ -86,6 +90,10 @@ type FlagValues struct {
 	MCPToken  string
 	Check     bool
 
+	BasePath     string
+	PublicURL    string
+	OAuthEnabled bool
+
 	Set map[string]bool
 }
 
@@ -135,29 +143,46 @@ type Config struct {
 	HTTPPath  string
 	MCPToken  string
 	Check     bool
+
+	BasePath     string
+	PublicURL    string
+	OAuthEnabled bool
+
+	OAuthPassword              string
+	OAuthSigningKey            []byte
+	OAuthTokenTTL              time.Duration
+	OAuthRefreshTTL            time.Duration
+	OAuthExtraRedirectPatterns []string
 }
 
 // Redacted returns a map safe for logging and status output. It never includes
 // tokens, passwords, cookies, or CSRF values.
 func (c *Config) Redacted() map[string]any {
 	return map[string]any{
-		"server_url":           c.ServerURL,
-		"auth_mode":            c.AuthMode,
-		"default_team_id":      c.DefaultTeamID,
-		"write_enabled":        c.WriteEnabled,
-		"destructive_enabled":  c.DestructiveEnabled,
-		"read_only":            !c.WriteEnabled,
-		"allowlist_restricted": c.AllowlistRaw != "" || len(c.TeamAllowlist) > 0 || len(c.ChannelAllowlist) > 0,
-		"max_message_len":      c.MaxMessageLen,
-		"write_limit":          c.WriteLimit,
-		"timeout_seconds":      int(c.Timeout / time.Second),
-		"max_retries":          c.MaxRetries,
-		"verify_ssl":           c.VerifySSL,
-		"cache_ttl_seconds":    int(c.CacheTTL / time.Second),
-		"max_download_mb":      c.MaxDownloadMB,
-		"downloads_dir":        c.DownloadsDir,
-		"transport":            c.Transport,
-		"config_path":          c.ConfigPath,
+		"server_url":                   c.ServerURL,
+		"auth_mode":                    c.AuthMode,
+		"default_team_id":              c.DefaultTeamID,
+		"write_enabled":                c.WriteEnabled,
+		"destructive_enabled":          c.DestructiveEnabled,
+		"read_only":                    !c.WriteEnabled,
+		"allowlist_restricted":         c.AllowlistRaw != "" || len(c.TeamAllowlist) > 0 || len(c.ChannelAllowlist) > 0,
+		"max_message_len":              c.MaxMessageLen,
+		"write_limit":                  c.WriteLimit,
+		"timeout_seconds":              int(c.Timeout / time.Second),
+		"max_retries":                  c.MaxRetries,
+		"verify_ssl":                   c.VerifySSL,
+		"cache_ttl_seconds":            int(c.CacheTTL / time.Second),
+		"max_download_mb":              c.MaxDownloadMB,
+		"downloads_dir":                c.DownloadsDir,
+		"transport":                    c.Transport,
+		"config_path":                  c.ConfigPath,
+		"base_path":                    c.BasePath,
+		"public_url":                   c.PublicURL,
+		"oauth_enabled":                c.OAuthEnabled,
+		"oauth_token_ttl_seconds":      int(c.OAuthTokenTTL / time.Second),
+		"oauth_refresh_ttl_seconds":    int(c.OAuthRefreshTTL / time.Second),
+		"oauth_password_configured":    c.OAuthPassword != "",
+		"oauth_signing_key_configured": len(c.OAuthSigningKey) > 0,
 	}
 }
 
@@ -372,6 +397,97 @@ func ValidateURL(raw string, allowHTTP bool) (string, error) {
 	return strings.TrimRight(u.String(), "/"), nil
 }
 
+// NormalizeBasePath normalizes an HTTP mount prefix such as "/mattermost".
+// Leading slashes are ensured, trailing slashes are removed, and an empty
+// value (or "/") means the root path.
+func NormalizeBasePath(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "/" {
+		return "", nil
+	}
+	if strings.ContainsAny(raw, " \t\r\n?#") {
+		return "", fmt.Errorf("invalid base path %q: must not contain whitespace, query, or fragment characters", raw)
+	}
+	cleaned := pathpkg.Clean("/" + strings.Trim(raw, "/"))
+	if cleaned == "/" || cleaned == "." {
+		return "", nil
+	}
+	switch {
+	case cleaned == "/health":
+		return "", fmt.Errorf("invalid base path %q: /health is reserved", raw)
+	case cleaned == "/oauth" || strings.HasPrefix(cleaned, "/oauth/"):
+		return "", fmt.Errorf("invalid base path %q: /oauth is reserved", raw)
+	case cleaned == "/.well-known" || strings.HasPrefix(cleaned, "/.well-known/"):
+		return "", fmt.Errorf("invalid base path %q: /.well-known is reserved", raw)
+	}
+	return cleaned, nil
+}
+
+// ValidatePublicURL normalizes and validates MATTERMOST_PUBLIC_URL, the
+// publicly reachable base URL of the MCP endpoint (for example
+// https://mcp.example.com/mattermost). It has no trailing slash, query, or
+// fragment.
+func ValidatePublicURL(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", nil
+	}
+	if !strings.Contains(raw, "://") {
+		return "", fmt.Errorf("invalid public URL %q: include the scheme (https://...)", raw)
+	}
+	if strings.ContainsAny(raw, " \t\r\n\"\\<>") {
+		return "", fmt.Errorf("invalid public URL %q: contains disallowed characters", raw)
+	}
+	u, err := parseURL(raw)
+	if err != nil {
+		return "", fmt.Errorf("invalid public URL %q: %w", raw, err)
+	}
+	if u.User != nil {
+		return "", fmt.Errorf("invalid public URL: credentials in the URL are not supported")
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return "", fmt.Errorf("invalid public URL: query strings and fragments are not supported")
+	}
+	if u.Hostname() == "" {
+		return "", fmt.Errorf("invalid public URL: missing host")
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https", "http":
+	default:
+		return "", fmt.Errorf("invalid public URL scheme %q: only http and https are supported", u.Scheme)
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	u.Host = strings.ToLower(u.Host)
+	u.Path = strings.TrimRight(pathpkg.Clean("/"+strings.Trim(u.Path, "/")), "/")
+	if u.Path == "/" {
+		u.Path = ""
+	}
+	u.RawPath = ""
+	u.RawQuery = ""
+	u.Fragment = ""
+	return strings.TrimRight(u.String(), "/"), nil
+}
+
+func readSecretEnv(lookup LookupEnv, valueName, fileName string) (string, error) {
+	if v, ok := lookup(valueName); ok && strings.TrimSpace(v) != "" {
+		return v, nil
+	}
+	path, ok := lookup(fileName)
+	if !ok || strings.TrimSpace(path) == "" {
+		return "", nil
+	}
+	path = ExpandHome(path, lookup)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", fileName, err)
+	}
+	v := strings.TrimRight(string(data), "\r\n")
+	if strings.TrimSpace(v) == "" {
+		return "", fmt.Errorf("%s (%s) is empty", fileName, path)
+	}
+	return v, nil
+}
+
 // Resolve resolves serve/status configuration using the precedence:
 // CLI flags > environment variables > saved config file.
 func Resolve(flags FlagValues, lookup LookupEnv) (*Config, error) {
@@ -576,47 +692,106 @@ func resolve(flags FlagValues, lookup LookupEnv, useSavedCreds bool) (*Config, *
 	}
 	mcpToken := stringValue(flags, "mcp-token", flags.MCPToken, lookup, []string{"MATTERMOST_MCP_TOKEN"}, "")
 
+	// Base path / public URL / OAuth 2.1 authorization server settings.
+	basePathRaw := stringValue(flags, "base-path", flags.BasePath, lookup, []string{"MATTERMOST_MCP_BASE_PATH"}, "")
+	basePath, err := NormalizeBasePath(basePathRaw)
+	if err != nil {
+		return nil, nil, err
+	}
+	publicURLRaw := stringValue(flags, "public-url", flags.PublicURL, lookup, []string{"MATTERMOST_PUBLIC_URL"}, "")
+	publicURL, err := ValidatePublicURL(publicURLRaw)
+	if err != nil {
+		return nil, nil, err
+	}
+	oauthEnabled, err := boolValue(flags, "oauth-enabled", flags.OAuthEnabled, lookup, []string{"MATTERMOST_OAUTH_ENABLED"}, false)
+	if err != nil {
+		return nil, nil, err
+	}
+	oauthPassword, err := readSecretEnv(lookup, "MATTERMOST_OAUTH_PASSWORD", "MATTERMOST_OAUTH_PASSWORD_FILE")
+	if err != nil {
+		return nil, nil, err
+	}
+	oauthSigningKeyRaw, err := readSecretEnv(lookup, "MATTERMOST_OAUTH_SIGNING_KEY", "MATTERMOST_OAUTH_SIGNING_KEY_FILE")
+	if err != nil {
+		return nil, nil, err
+	}
+	oauthSigningKey := []byte(strings.TrimSpace(oauthSigningKeyRaw))
+	oauthTokenTTLSec, err := intValue(flags, "oauth-token-ttl", 0, lookup, []string{"MATTERMOST_OAUTH_TOKEN_TTL"}, DefaultOAuthTokenTTLSec)
+	if err != nil {
+		return nil, nil, err
+	}
+	if oauthTokenTTLSec <= 0 {
+		return nil, nil, fmt.Errorf("MATTERMOST_OAUTH_TOKEN_TTL must be greater than 0 seconds")
+	}
+	oauthRefreshTTLSec, err := intValue(flags, "oauth-refresh-ttl", 0, lookup, []string{"MATTERMOST_OAUTH_REFRESH_TTL"}, DefaultOAuthRefreshTTLSec)
+	if err != nil {
+		return nil, nil, err
+	}
+	if oauthRefreshTTLSec <= 0 {
+		return nil, nil, fmt.Errorf("MATTERMOST_OAUTH_REFRESH_TTL must be greater than 0 seconds")
+	}
+	oauthExtraRedirects := SplitCSV(stringValue(flags, "oauth-allowed-redirect-uris", "", lookup, []string{"MATTERMOST_OAUTH_ALLOWED_REDIRECT_URIS"}, ""))
+	if oauthEnabled {
+		if transport == "http" && publicURL == "" {
+			return nil, nil, fmt.Errorf("MATTERMOST_PUBLIC_URL is required when OAuth is enabled with the HTTP transport (set --public-url or MATTERMOST_PUBLIC_URL)")
+		}
+		if strings.TrimSpace(oauthPassword) == "" {
+			return nil, nil, fmt.Errorf("MATTERMOST_OAUTH_PASSWORD or MATTERMOST_OAUTH_PASSWORD_FILE is required when OAuth is enabled")
+		}
+		if len(oauthSigningKey) < MinOAuthSigningKeyBytes {
+			return nil, nil, fmt.Errorf("MATTERMOST_OAUTH_SIGNING_KEY or MATTERMOST_OAUTH_SIGNING_KEY_FILE must be at least %d bytes when OAuth is enabled", MinOAuthSigningKeyBytes)
+		}
+	}
+
 	if writeEnabled && auth.Mode == AuthCookie && auth.CSRF == "" {
 		return nil, nil, fmt.Errorf("cookie authentication with writes enabled requires a CSRF token (set --csrf or MATTERMOST_CSRF)")
 	}
 
 	cfg := &Config{
-		ServerURL:          serverURL,
-		AuthMode:           auth.Mode,
-		Token:              auth.Token,
-		Username:           auth.Username,
-		Password:           auth.Password,
-		MFAToken:           auth.MFAToken,
-		Cookie:             auth.Cookie,
-		CSRF:               auth.CSRF,
-		UserID:             auth.UserID,
-		DefaultTeamID:      defaultTeam,
-		ConfigPath:         path,
-		WriteEnabled:       writeEnabled,
-		DestructiveEnabled: writeEnabled && allowDestructive,
-		AllowlistRaw:       allowRaw,
-		TeamAllowlist:      SplitCSV(teamAllowRaw),
-		ChannelAllowlist:   SplitCSV(channelAllowRaw),
-		MaxMessageLen:      maxMsgLen,
-		WriteLimit:         writeLimit,
-		WriteWindow:        DefaultWriteWindow,
-		ShowEmails:         showEmails,
-		Timeout:            time.Duration(timeoutSec) * time.Second,
-		MaxRetries:         maxRetries,
-		VerifySSL:          verifySSL,
-		AllowHTTP:          allowHTTP,
-		ExtraCACerts:       extraCA,
-		LogLevel:           logLevelRaw,
-		CacheTTL:           time.Duration(cacheTTLSec) * time.Second,
-		MaxDownloadMB:      maxDownloadMB,
-		UploadDirs:         uploadDirs,
-		DownloadsDir:       downloadsDir,
-		Transport:          transport,
-		HTTPHost:           host,
-		HTTPPort:           port,
-		HTTPPath:           httpPath,
-		MCPToken:           mcpToken,
-		Check:              flags.Check,
+		ServerURL:                  serverURL,
+		AuthMode:                   auth.Mode,
+		Token:                      auth.Token,
+		Username:                   auth.Username,
+		Password:                   auth.Password,
+		MFAToken:                   auth.MFAToken,
+		Cookie:                     auth.Cookie,
+		CSRF:                       auth.CSRF,
+		UserID:                     auth.UserID,
+		DefaultTeamID:              defaultTeam,
+		ConfigPath:                 path,
+		WriteEnabled:               writeEnabled,
+		DestructiveEnabled:         writeEnabled && allowDestructive,
+		AllowlistRaw:               allowRaw,
+		TeamAllowlist:              SplitCSV(teamAllowRaw),
+		ChannelAllowlist:           SplitCSV(channelAllowRaw),
+		MaxMessageLen:              maxMsgLen,
+		WriteLimit:                 writeLimit,
+		WriteWindow:                DefaultWriteWindow,
+		ShowEmails:                 showEmails,
+		Timeout:                    time.Duration(timeoutSec) * time.Second,
+		MaxRetries:                 maxRetries,
+		VerifySSL:                  verifySSL,
+		AllowHTTP:                  allowHTTP,
+		ExtraCACerts:               extraCA,
+		LogLevel:                   logLevelRaw,
+		CacheTTL:                   time.Duration(cacheTTLSec) * time.Second,
+		MaxDownloadMB:              maxDownloadMB,
+		UploadDirs:                 uploadDirs,
+		DownloadsDir:               downloadsDir,
+		Transport:                  transport,
+		HTTPHost:                   host,
+		HTTPPort:                   port,
+		HTTPPath:                   httpPath,
+		MCPToken:                   mcpToken,
+		Check:                      flags.Check,
+		BasePath:                   basePath,
+		PublicURL:                  publicURL,
+		OAuthEnabled:               oauthEnabled,
+		OAuthPassword:              oauthPassword,
+		OAuthSigningKey:            oauthSigningKey,
+		OAuthTokenTTL:              time.Duration(oauthTokenTTLSec) * time.Second,
+		OAuthRefreshTTL:            time.Duration(oauthRefreshTTLSec) * time.Second,
+		OAuthExtraRedirectPatterns: oauthExtraRedirects,
 	}
 	return cfg, saved, nil
 }

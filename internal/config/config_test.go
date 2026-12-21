@@ -432,6 +432,229 @@ func TestWriteAndDestructiveResolution(t *testing.T) {
 	}
 }
 
+func TestBasePathAndPublicURL(t *testing.T) {
+	baseCases := []struct {
+		raw     string
+		want    string
+		wantErr string
+	}{
+		{"", "", ""},
+		{"/", "", ""},
+		{"mattermost", "/mattermost", ""},
+		{"/mattermost", "/mattermost", ""},
+		{"/mattermost/", "/mattermost", ""},
+		{"//mattermost//", "/mattermost", ""},
+		{"/a/b/", "/a/b", ""},
+		{"/health", "", "/health is reserved"},
+		{"/oauth", "", "/oauth is reserved"},
+		{"/oauth/token", "", "/oauth is reserved"},
+		{"/.well-known", "", "/.well-known is reserved"},
+		{"/bad path", "", "must not contain"},
+		{"/bad?x=1", "", "must not contain"},
+	}
+	for _, tc := range baseCases {
+		got, err := NormalizeBasePath(tc.raw)
+		if tc.wantErr != "" {
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("NormalizeBasePath(%q) err=%v want %q", tc.raw, err, tc.wantErr)
+			}
+			continue
+		}
+		if err != nil || got != tc.want {
+			t.Errorf("NormalizeBasePath(%q)=%q,%v want %q", tc.raw, got, err, tc.want)
+		}
+	}
+
+	urlCases := []struct {
+		raw     string
+		want    string
+		wantErr string
+	}{
+		{"", "", ""},
+		{"https://mcp.example.com/mattermost/", "https://mcp.example.com/mattermost", ""},
+		{"https://MCP.EXAMPLE.COM/mattermost", "https://mcp.example.com/mattermost", ""},
+		{"https://mcp.example.com/", "https://mcp.example.com", ""},
+		{"http://127.0.0.1:8732/mattermost/", "http://127.0.0.1:8732/mattermost", ""},
+		{"mcp.example.com/mattermost", "", "include the scheme"},
+		{"ftp://mcp.example.com", "", "invalid public URL scheme"},
+		{"https://user:pass@mcp.example.com", "", "credentials"},
+		{"https://mcp.example.com/mattermost?x=1", "", "query strings"},
+		{"https://mcp.example.com/mattermost#frag", "", "query strings and fragments"},
+		{`https://mcp.example.com/"bad`, "", "disallowed characters"},
+		{"https://", "", "missing host"},
+	}
+	for _, tc := range urlCases {
+		got, err := ValidatePublicURL(tc.raw)
+		if tc.wantErr != "" {
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("ValidatePublicURL(%q) err=%v want %q", tc.raw, err, tc.wantErr)
+			}
+			continue
+		}
+		if err != nil || got != tc.want {
+			t.Errorf("ValidatePublicURL(%q)=%q,%v want %q", tc.raw, got, err, tc.want)
+		}
+	}
+}
+
+func TestOAuthConfigResolution(t *testing.T) {
+	home := t.TempDir()
+	key := strings.Repeat("k", 32)
+	baseEnv := map[string]string{
+		"HOME": home, "MATTERMOST_URL": "https://mm.example", "MATTERMOST_TOKEN": "tok",
+		"MATTERMOST_MCP_TRANSPORT":     "http",
+		"MATTERMOST_MCP_BASE_PATH":     "/mattermost/",
+		"MATTERMOST_PUBLIC_URL":        "https://mcp.example.com/mattermost/",
+		"MATTERMOST_OAUTH_ENABLED":     "1",
+		"MATTERMOST_OAUTH_PASSWORD":    "oauth-pass",
+		"MATTERMOST_OAUTH_SIGNING_KEY": key,
+	}
+	with := func(extra map[string]string) map[string]string {
+		m := map[string]string{}
+		for k, v := range baseEnv {
+			m[k] = v
+		}
+		for k, v := range extra {
+			m[k] = v
+		}
+		return m
+	}
+
+	cfg, err := Resolve(FlagValues{}, mapLookup(with(map[string]string{
+		"MATTERMOST_OAUTH_TOKEN_TTL":             "120",
+		"MATTERMOST_OAUTH_REFRESH_TTL":           "240",
+		"MATTERMOST_OAUTH_ALLOWED_REDIRECT_URIS": "https://extra.example/*, https://two.example/cb",
+	})))
+	if err != nil {
+		t.Fatalf("Resolve OAuth: %v", err)
+	}
+	if cfg.BasePath != "/mattermost" || cfg.PublicURL != "https://mcp.example.com/mattermost" || !cfg.OAuthEnabled ||
+		cfg.OAuthPassword != "oauth-pass" || string(cfg.OAuthSigningKey) != key {
+		t.Fatalf("oauth config = base=%q public=%q enabled=%v pw=%q keylen=%d", cfg.BasePath, cfg.PublicURL, cfg.OAuthEnabled, cfg.OAuthPassword, len(cfg.OAuthSigningKey))
+	}
+	if cfg.OAuthTokenTTL != 120*time.Second || cfg.OAuthRefreshTTL != 240*time.Second {
+		t.Fatalf("TTLs = %v/%v", cfg.OAuthTokenTTL, cfg.OAuthRefreshTTL)
+	}
+	if len(cfg.OAuthExtraRedirectPatterns) != 2 || cfg.OAuthExtraRedirectPatterns[0] != "https://extra.example/*" || cfg.OAuthExtraRedirectPatterns[1] != "https://two.example/cb" {
+		t.Fatalf("extra redirect patterns = %v", cfg.OAuthExtraRedirectPatterns)
+	}
+	if strings.Contains(strings.Join([]string{cfg.PublicURL}, " "), cfg.OAuthPassword) {
+		t.Fatal("unexpected secret leak")
+	}
+	redacted, _ := json.Marshal(cfg.Redacted())
+	if strings.Contains(string(redacted), "oauth-pass") || strings.Contains(string(redacted), key) {
+		t.Fatalf("Redacted leaked OAuth secrets: %s", redacted)
+	}
+	if !strings.Contains(string(redacted), `"oauth_enabled":true`) || !strings.Contains(string(redacted), `"base_path":"/mattermost"`) {
+		t.Fatalf("Redacted missing OAuth summary fields: %s", redacted)
+	}
+
+	// Defaults for TTLs.
+	cfg, err = Resolve(FlagValues{}, mapLookup(baseEnv))
+	if err != nil {
+		t.Fatalf("Resolve defaults: %v", err)
+	}
+	if cfg.OAuthTokenTTL != time.Hour || cfg.OAuthRefreshTTL != 30*24*time.Hour {
+		t.Fatalf("default TTLs = %v/%v", cfg.OAuthTokenTTL, cfg.OAuthRefreshTTL)
+	}
+
+	// Missing public URL with HTTP + OAuth.
+	env := with(nil)
+	delete(env, "MATTERMOST_PUBLIC_URL")
+	if _, err := Resolve(FlagValues{}, mapLookup(env)); err == nil || !strings.Contains(err.Error(), "MATTERMOST_PUBLIC_URL is required") {
+		t.Fatalf("missing public URL err = %v", err)
+	}
+	// Malformed public URL.
+	env = with(map[string]string{"MATTERMOST_PUBLIC_URL": "mcp.example.com/mattermost"})
+	if _, err := Resolve(FlagValues{}, mapLookup(env)); err == nil || !strings.Contains(err.Error(), "invalid public URL") {
+		t.Fatalf("malformed public URL err = %v", err)
+	}
+	// Missing password.
+	env = with(nil)
+	delete(env, "MATTERMOST_OAUTH_PASSWORD")
+	if _, err := Resolve(FlagValues{}, mapLookup(env)); err == nil || !strings.Contains(err.Error(), "MATTERMOST_OAUTH_PASSWORD") {
+		t.Fatalf("missing password err = %v", err)
+	}
+	// Short signing key.
+	env = with(map[string]string{"MATTERMOST_OAUTH_SIGNING_KEY": "short"})
+	if _, err := Resolve(FlagValues{}, mapLookup(env)); err == nil || !strings.Contains(err.Error(), "at least 32 bytes") {
+		t.Fatalf("short key err = %v", err)
+	}
+	// Invalid TTLs.
+	env = with(map[string]string{"MATTERMOST_OAUTH_TOKEN_TTL": "0"})
+	if _, err := Resolve(FlagValues{}, mapLookup(env)); err == nil || !strings.Contains(err.Error(), "MATTERMOST_OAUTH_TOKEN_TTL") {
+		t.Fatalf("zero token TTL err = %v", err)
+	}
+	env = with(map[string]string{"MATTERMOST_OAUTH_REFRESH_TTL": "-5"})
+	if _, err := Resolve(FlagValues{}, mapLookup(env)); err == nil || !strings.Contains(err.Error(), "MATTERMOST_OAUTH_REFRESH_TTL") {
+		t.Fatalf("negative refresh TTL err = %v", err)
+	}
+
+	// Password and signing key from files.
+	pwFile := filepath.Join(home, "oauth-password")
+	keyFile := filepath.Join(home, "oauth-key")
+	if err := os.WriteFile(pwFile, []byte("file-pass\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyFile, []byte(strings.Repeat("f", 40)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env = with(nil)
+	delete(env, "MATTERMOST_OAUTH_PASSWORD")
+	delete(env, "MATTERMOST_OAUTH_SIGNING_KEY")
+	env["MATTERMOST_OAUTH_PASSWORD_FILE"] = pwFile
+	env["MATTERMOST_OAUTH_SIGNING_KEY_FILE"] = keyFile
+	cfg, err = Resolve(FlagValues{}, mapLookup(env))
+	if err != nil {
+		t.Fatalf("Resolve secret files: %v", err)
+	}
+	if cfg.OAuthPassword != "file-pass" || string(cfg.OAuthSigningKey) != strings.Repeat("f", 40) {
+		t.Fatalf("file secrets = pw %q key %q", cfg.OAuthPassword, string(cfg.OAuthSigningKey))
+	}
+	// Env beats file.
+	env["MATTERMOST_OAUTH_PASSWORD"] = "env-pass"
+	env["MATTERMOST_OAUTH_SIGNING_KEY"] = strings.Repeat("e", 32)
+	cfg, err = Resolve(FlagValues{}, mapLookup(env))
+	if err != nil || cfg.OAuthPassword != "env-pass" || string(cfg.OAuthSigningKey) != strings.Repeat("e", 32) {
+		t.Fatalf("env beat file: cfg=%+v err=%v", cfg, err)
+	}
+	// Missing secret file errors.
+	env["MATTERMOST_OAUTH_PASSWORD_FILE"] = filepath.Join(home, "missing")
+	delete(env, "MATTERMOST_OAUTH_PASSWORD")
+	if _, err := Resolve(FlagValues{}, mapLookup(env)); err == nil || !strings.Contains(err.Error(), "MATTERMOST_OAUTH_PASSWORD_FILE") {
+		t.Fatalf("missing password file err = %v", err)
+	}
+
+	// OAuth disabled allows omitting all OAuth secrets; base path still applies.
+	env = map[string]string{
+		"HOME": home, "MATTERMOST_URL": "https://mm.example", "MATTERMOST_TOKEN": "tok",
+		"MATTERMOST_MCP_TRANSPORT": "http", "MATTERMOST_MCP_BASE_PATH": "/mattermost",
+	}
+	cfg, err = Resolve(FlagValues{}, mapLookup(env))
+	if err != nil || cfg.OAuthEnabled || cfg.BasePath != "/mattermost" {
+		t.Fatalf("oauth disabled resolve: cfg=%+v err=%v", cfg, err)
+	}
+
+	// Stdio + OAuth enabled does not require public URL when password/key exist.
+	env["MATTERMOST_MCP_TRANSPORT"] = "stdio"
+	env["MATTERMOST_OAUTH_ENABLED"] = "1"
+	env["MATTERMOST_OAUTH_PASSWORD"] = "pw"
+	env["MATTERMOST_OAUTH_SIGNING_KEY"] = key
+	if cfg, err := Resolve(FlagValues{}, mapLookup(env)); err != nil || !cfg.OAuthEnabled || cfg.PublicURL != "" {
+		t.Fatalf("stdio oauth resolve: cfg=%+v err=%v", cfg, err)
+	}
+
+	// Flags override env for base path, public URL, OAuth enabled.
+	flags := FlagValues{
+		BasePath: "/flag", PublicURL: "https://flag.example.com/flag", OAuthEnabled: false,
+		Set: map[string]bool{"base-path": true, "public-url": true, "oauth-enabled": true},
+	}
+	cfg, err = Resolve(flags, mapLookup(baseEnv))
+	if err != nil || cfg.BasePath != "/flag" || cfg.PublicURL != "https://flag.example.com/flag" || cfg.OAuthEnabled {
+		t.Fatalf("flag override resolve: cfg=%+v err=%v", cfg, err)
+	}
+}
+
 func TestResolveLoginIgnoresSavedCredentials(t *testing.T) {
 	base := t.TempDir()
 	cfgPath := filepath.Join(base, "config.json")

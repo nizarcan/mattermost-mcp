@@ -1,0 +1,15 @@
+.git
+.gitignore
+.github
+bin
+dist
+docs
+examples
+*.test
+*.out
+coverage.txt
+cover.out
+Makefile
+README.md
+SECURITY.md
+LICENSE

@@ -1,10 +1,11 @@
 BINARY  := mattermost-mcp
 BIN_DIR := bin
 VERSION ?= 0.1.0
+IMAGE   ?= mattermost-mcp:$(VERSION)
 LDFLAGS := -s -w -X main.version=$(VERSION)
 GO      ?= go
 
-.PHONY: build test vet race run check fmt clean install
+.PHONY: build test vet race run check fmt clean install docker-build
 
 build:
 	@mkdir -p $(BIN_DIR)
@@ -29,6 +30,9 @@ fmt:
 
 install:
 	$(GO) install -ldflags "$(LDFLAGS)" ./cmd/mattermost-mcp
+
+docker-build:
+	docker build --build-arg VERSION=$(VERSION) -t $(IMAGE) .
 
 clean:
 	rm -rf $(BIN_DIR) dist

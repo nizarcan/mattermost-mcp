@@ -5,8 +5,6 @@ package main
 import (
 	"bufio"
 	"context"
-	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -14,10 +12,8 @@ import (
 	"io"
 	"log/slog"
 	"net"
-	"net/http"
 	"os"
 	"os/signal"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -90,7 +86,9 @@ Environment variables:
   MATTERMOST_TIMEOUT, MATTERMOST_MAX_RETRIES, MATTERMOST_VERIFY_SSL=false,
   MATTERMOST_ALLOW_HTTP=1, MATTERMOST_EXTRA_CA_CERTS, MATTERMOST_LOG_LEVEL,
   MATTERMOST_CACHE_TTL, MATTERMOST_MAX_DOWNLOAD_MB, MATTERMOST_UPLOAD_DIRS,
-  MATTERMOST_DOWNLOADS_DIR, MATTERMOST_MCP_TOKEN.
+  MATTERMOST_DOWNLOADS_DIR, MATTERMOST_MCP_TOKEN, MATTERMOST_MCP_BASE_PATH,
+  MATTERMOST_PUBLIC_URL, MATTERMOST_OAUTH_ENABLED, MATTERMOST_OAUTH_PASSWORD,
+  MATTERMOST_OAUTH_SIGNING_KEY, MATTERMOST_OAUTH_ALLOWED_REDIRECT_URIS.
 
 Run 'mattermost-mcp <command> --help' for command-specific flags.
 `, version)
@@ -103,9 +101,12 @@ Runs the MCP server. Default transport is stdio (stdout is protocol only; logs g
 
 Server flags:
   --transport stdio|http     Transport (default stdio)
-  --host HOST                HTTP bind host (default 127.0.0.1; non-loopback requires --mcp-token)
+  --host HOST                HTTP bind host (default 127.0.0.1; non-loopback requires --mcp-token or --oauth-enabled)
   --port PORT                HTTP bind port (default 8732)
   --path PATH                HTTP MCP endpoint path (default /mcp)
+  --base-path PATH           HTTP mount prefix (e.g. /mattermost); empty means root (env MATTERMOST_MCP_BASE_PATH)
+  --public-url URL           Public base URL of the MCP endpoint for OAuth issuer/resource (env MATTERMOST_PUBLIC_URL)
+  --oauth-enabled            Enable the OAuth 2.1 authorization server (env MATTERMOST_OAUTH_ENABLED=1)
   --mcp-token TOKEN          Require Authorization: Bearer TOKEN on the HTTP MCP endpoint (env MATTERMOST_MCP_TOKEN preferred)
   --check                    Validate configuration, print redacted summary, and exit
 
@@ -254,6 +255,9 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&vals.Host, "host", "", "HTTP bind host")
 	fs.IntVar(&vals.Port, "port", 0, "HTTP bind port")
 	fs.StringVar(&vals.Path, "path", "", "HTTP MCP path")
+	fs.StringVar(&vals.BasePath, "base-path", "", "HTTP mount prefix (for example /mattermost)")
+	fs.StringVar(&vals.PublicURL, "public-url", "", "public base URL of the MCP endpoint")
+	fs.BoolVar(&vals.OAuthEnabled, "oauth-enabled", false, "enable OAuth 2.1 authorization server")
 	fs.StringVar(&vals.MCPToken, "mcp-token", "", "HTTP bearer token")
 	fs.BoolVar(&vals.Check, "check", false, "validate configuration and exit")
 	help, err := parseFlags(fs, args, &vals)
@@ -305,101 +309,6 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	default:
 		fmt.Fprintf(stderr, "mattermost-mcp: unsupported transport %q\n", cfg.Transport)
 		return 1
-	}
-}
-
-func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
-}
-
-func bearerAuth(expected string, next http.Handler) http.Handler {
-	if expected == "" {
-		return next
-	}
-	expectedHash := sha256.Sum256([]byte(expected))
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		header := r.Header.Get("Authorization")
-		const prefix = "bearer "
-		hasPrefix := len(header) > len(prefix) && strings.EqualFold(header[:len(prefix)], prefix)
-		provided := ""
-		if hasPrefix {
-			provided = strings.TrimSpace(header[len(prefix):])
-		}
-		providedHash := sha256.Sum256([]byte(provided))
-		if !hasPrefix || subtle.ConstantTimeCompare(providedHash[:], expectedHash[:]) != 1 {
-			w.Header().Set("WWW-Authenticate", `Bearer realm="mattermost-mcp"`)
-			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized", "message": "missing or invalid bearer token"})
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
-}
-
-func runHTTP(ctx context.Context, app *mcpserver.App, cfg *config.Config, logger *slog.Logger) error {
-	if cfg.HTTPPath == "/health" {
-		return fmt.Errorf("HTTP path must not be /health")
-	}
-	if !isLoopbackHost(cfg.HTTPHost) && cfg.MCPToken == "" {
-		return fmt.Errorf("refusing to bind HTTP transport on non-loopback host %q without a bearer token; set MATTERMOST_MCP_TOKEN or --mcp-token", cfg.HTTPHost)
-	}
-	srv := app.NewServer()
-	mcpHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, &mcp.StreamableHTTPOptions{
-		Logger:         logger,
-		SessionTimeout: time.Hour,
-	})
-	protected := bearerAuth(cfg.MCPToken, mcpHandler)
-	root := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/health":
-			if r.Method != http.MethodGet && r.Method != http.MethodHead {
-				w.Header().Set("Allow", "GET, HEAD")
-				writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
-				return
-			}
-			writeJSON(w, http.StatusOK, map[string]any{
-				"status":              "ok",
-				"name":                "mattermost-mcp",
-				"version":             version,
-				"transport":           "http",
-				"write_enabled":       cfg.WriteEnabled,
-				"destructive_enabled": cfg.DestructiveEnabled,
-				"auth_required":       cfg.MCPToken != "",
-			})
-		case cfg.HTTPPath:
-			protected.ServeHTTP(w, r)
-		default:
-			writeJSON(w, http.StatusNotFound, map[string]any{"error": "not found"})
-		}
-	})
-
-	addr := net.JoinHostPort(cfg.HTTPHost, strconv.Itoa(cfg.HTTPPort))
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		return fmt.Errorf("listen on %s: %w", addr, err)
-	}
-	httpSrv := &http.Server{
-		Handler:           root,
-		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       120 * time.Second,
-	}
-	logger.Info("starting mattermost-mcp HTTP server", "url", "http://"+ln.Addr().String()+cfg.HTTPPath, "health", "http://"+ln.Addr().String()+"/health",
-		"server", cfg.ServerURL, "auth_mode", cfg.AuthMode, "write_enabled", cfg.WriteEnabled, "destructive_enabled", cfg.DestructiveEnabled,
-		"auth_required", cfg.MCPToken != "", "allowlist_restricted", app.Guard.Allowlist().Restricted())
-	errCh := make(chan error, 1)
-	go func() { errCh <- httpSrv.Serve(ln) }()
-	select {
-	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = httpSrv.Shutdown(shutdownCtx)
-		return nil
-	case err := <-errCh:
-		if errors.Is(err, http.ErrServerClosed) {
-			return nil
-		}
-		return err
 	}
 }
 
