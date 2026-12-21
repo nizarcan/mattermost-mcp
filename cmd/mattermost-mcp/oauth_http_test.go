@@ -365,7 +365,6 @@ func TestHTTPOAuthFullFlow(t *testing.T) {
 		{"response_type": {"code"}, "client_id": {clientID}, "redirect_uri": {"http://localhost:9876/other"}, "code_challenge": {challenge}, "code_challenge_method": {"S256"}},
 		{"response_type": {"code"}, "client_id": {clientID}, "redirect_uri": {redirectURI}, "code_challenge": {challenge}, "code_challenge_method": {"plain"}},
 		{"response_type": {"code"}, "client_id": {clientID}, "redirect_uri": {redirectURI}, "code_challenge": {"short"}, "code_challenge_method": {"S256"}},
-		{"response_type": {"code"}, "client_id": {clientID}, "redirect_uri": {redirectURI}, "code_challenge": {challenge}, "code_challenge_method": {"S256"}, "scope": {"admin"}},
 		{"response_type": {"code"}, "client_id": {clientID}, "redirect_uri": {redirectURI}, "code_challenge": {challenge}, "code_challenge_method": {"S256"}, "resource": {"https://other.example/mcp"}},
 	}
 	for i, q := range invalidQueries {

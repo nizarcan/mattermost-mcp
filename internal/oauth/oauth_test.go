@@ -212,7 +212,7 @@ func TestPKCEAndScopeAndPassword(t *testing.T) {
 		t.Fatal("invalid challenge accepted")
 	}
 
-	for _, raw := range []string{"", "mcp", "mcp offline_access", "offline_access mcp", "mcp mcp"} {
+	for _, raw := range []string{"", "mcp", "mcp offline_access", "offline_access mcp", "mcp mcp", "offline_access", "admin", "mcp admin", "openid profile"} {
 		if _, err := normalizeScope(raw); err != nil {
 			t.Errorf("normalizeScope(%q) error: %v", raw, err)
 		}
@@ -220,10 +220,11 @@ func TestPKCEAndScopeAndPassword(t *testing.T) {
 	if got, _ := normalizeScope("mcp offline_access mcp"); got != "mcp offline_access" {
 		t.Fatalf("normalizeScope dedupe = %q", got)
 	}
-	for _, raw := range []string{"admin", "offline_access", "mcp admin"} {
-		if _, err := normalizeScope(raw); err == nil {
-			t.Errorf("normalizeScope(%q) accepted", raw)
-		}
+	if got, _ := normalizeScope("offline_access"); got != "mcp offline_access" {
+		t.Fatalf("normalizeScope(offline_access) = %q", got)
+	}
+	if got, _ := normalizeScope("openid"); got != "mcp" {
+		t.Fatalf("normalizeScope(openid) = %q", got)
 	}
 
 	srv, _ := NewServer(Options{Issuer: "https://mcp.example.com", SigningKey: testKey(), Password: "s3cret"})

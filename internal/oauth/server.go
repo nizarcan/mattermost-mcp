@@ -231,26 +231,17 @@ func scopeContains(scope, want string) bool {
 	return false
 }
 
+// normalizeScope always grants the single "mcp" scope and preserves a request
+// for "offline_access" (refresh tokens). Unknown scopes requested by clients
+// (for example openid/profile from generic OAuth libraries) are ignored rather
+// than rejected so third-party MCP clients can complete the flow.
 func normalizeScope(raw string) (string, error) {
-	fields := strings.Fields(raw)
-	if len(fields) == 0 {
-		return "mcp", nil
-	}
-	seen := make(map[string]bool)
-	out := make([]string, 0, len(fields))
-	for _, f := range fields {
-		switch f {
-		case "mcp", "offline_access":
-			if !seen[f] {
-				seen[f] = true
-				out = append(out, f)
-			}
-		default:
-			return "", fmt.Errorf("unsupported scope %q", f)
+	out := []string{"mcp"}
+	for _, f := range strings.Fields(raw) {
+		if f == "offline_access" {
+			out = append(out, "offline_access")
+			break
 		}
-	}
-	if !seen["mcp"] {
-		return "", errors.New("scope must include mcp")
 	}
 	return strings.Join(out, " "), nil
 }
