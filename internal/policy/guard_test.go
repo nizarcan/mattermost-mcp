@@ -13,7 +13,7 @@ import (
 )
 
 func TestParseAllowlist(t *testing.T) {
-	a, err := ParseAllowlist(" can , eng/general , @Alex , other/random ", []string{"team-id-1"}, []string{"chan-id-1"})
+	a, err := ParseAllowlist(" eng , eng/general , @Alex , other/random ", []string{"team-id-1"}, []string{"chan-id-1"})
 	if err != nil {
 		t.Fatalf("ParseAllowlist: %v", err)
 	}

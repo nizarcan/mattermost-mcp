@@ -50,14 +50,11 @@ so the same binary works on ARM64 hosts and x86 hosts.
 
 ## Quick start
 
-This example uses `https://mattermost.example.com`, team slug `eng`, and
-channels such as `engineering` and `ops-alerts`. A read-oriented bot
-token (`mattermost-bot`) is stored in your secret manager at `kv-apps/mattermost/app` field `token`.
+Point the server at your Mattermost URL and a bot or personal access token.
 
 ```bash
-# Read the bot token into an environment variable without echoing it.
 export MATTERMOST_URL="https://mattermost.example.com"
-export MATTERMOST_TOKEN="$(VAULT_ADDR=https://vault.example.com vault kv get -field=token kv-apps/mattermost/app)"
+export MATTERMOST_TOKEN="<your-bot-or-personal-access-token>"
 
 # Check what the server sees (prints no secrets).
 mattermost-mcp status
@@ -66,12 +63,10 @@ mattermost-mcp status
 mattermost-mcp serve
 ```
 
-The bot account only sees channels it is a member of (for `mattermost-bot` on the
-reference server: `eng/engineering`, `eng/town-square`, and
-`eng/off-topic`). Add the bot to a private channel, or authenticate as a user
-with a PAT or `login`, to access other channels. Everything is **read-only**
-unless you opt in to writes; a bot needs appropriate permissions and channel
-membership for writes too.
+The account only sees channels it is a member of. Add the bot to a private
+channel, or authenticate as a user with a PAT or `login`, to access other
+channels. Everything is **read-only** unless you opt in to writes; a bot needs
+appropriate permissions and channel membership for writes too.
 
 To save credentials locally for clients that do not pass env vars:
 
@@ -480,7 +475,7 @@ Reference settings for `https://mcp.example.com/mattermost`:
 ```yaml
 # Container environment (secrets injected via your secret manager / mounted files)
 MATTERMOST_URL: https://mattermost.example.com
-MATTERMOST_TOKEN: <from your secret manager kv-apps/mattermost/app>
+MATTERMOST_TOKEN: <your Mattermost bot or user token>
 MATTERMOST_MCP_BASE_PATH: /mattermost
 MATTERMOST_PUBLIC_URL: https://mcp.example.com/mattermost
 MATTERMOST_OAUTH_ENABLED: "1"
@@ -493,9 +488,9 @@ Run the image listening on `0.0.0.0:8732` (the image default command is
 `serve`; pass `--transport http --host 0.0.0.0`). Route both `/mattermost*`
 and `/.well-known/*/mattermost*` (for example Traefik path prefix rules) to
 the service, and probe `/health` (or `/mattermost/health`) on port `8732`.
-Keep the signing key and OAuth password in Kubernetes secrets sourced from
-your secret manager; never bake them into the image or ConfigMap. The password is what users
-type on the browser login page during OAuth authorization.
+Keep the signing key and OAuth password in Kubernetes secrets; never bake them
+into the image or ConfigMap. The password is what users type on the browser
+login page during OAuth authorization.
 
 ## Container image
 
@@ -540,8 +535,8 @@ needed in the client:
 - **ChatGPT:** Settings → Connectors → **Add custom MCP server**, enter
   `https://mcp.example.com/mattermost`. ChatGPT discovers the OAuth metadata,
   registers a client, opens the Mattermost MCP login page, and completes PKCE.
-  Enter the `MATTERMOST_OAUTH_PASSWORD` value configured for the
-  server (the password is only on the browser login page, not in ChatGPT).
+  Enter the `MATTERMOST_OAUTH_PASSWORD` value configured for the server (the
+  password is only on the browser login page, not in ChatGPT).
   The server must be reachable at the public URL with OAuth enabled.
 - **Claude Code:**
 
