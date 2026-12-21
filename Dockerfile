@@ -3,7 +3,9 @@
 FROM --platform=$BUILDPLATFORM golang:1.25 AS build
 WORKDIR /src
 ARG TARGETOS=linux
-ARG TARGETARCH=amd64
+# No default: BuildKit supplies TARGETARCH per --platform (setting a default
+# overrides the automatic platform arg and produces an amd64 binary for arm64).
+ARG TARGETARCH
 ARG VERSION=dev
 COPY go.mod go.sum ./
 RUN go mod download
