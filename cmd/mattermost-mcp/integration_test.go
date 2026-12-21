@@ -403,6 +403,9 @@ func TestBinaryHTTPIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("http MCP connect: %v; stderr:\n%s", err, stderr.String())
 	}
+	if got := session.InitializeResult().ProtocolVersion; got != "2026-07-28" {
+		t.Fatalf("HTTP transport negotiated protocol %q, want 2026-07-28", got)
+	}
 	tools, err := session.ListTools(ctx, nil)
 	if err != nil || len(tools.Tools) != 26 {
 		t.Fatalf("http tools/list = %d, err=%v, want 26", len(tools.Tools), err)

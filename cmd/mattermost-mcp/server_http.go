@@ -127,9 +127,13 @@ func newHTTPHandler(app *mcpserver.App, cfg *config.Config, logger *slog.Logger)
 		return nil, nil, fmt.Errorf("HTTP path must not be /health")
 	}
 	mcpSrv := app.NewServer()
+	// Stateless mode is required for the MCP 2026-07-28 protocol (SEP-2575 /
+	// server/discover). Modern clients such as OpenCode ignore the tools of
+	// stateful servers that only negotiate 2025-11-25. None of the tools keep
+	// per-session state, so every request can safely get a fresh session.
 	mcpHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return mcpSrv }, &mcp.StreamableHTTPOptions{
-		Logger:         logger,
-		SessionTimeout: time.Hour,
+		Logger:    logger,
+		Stateless: true,
 	})
 
 	var oauthSrv *oauth.Server
